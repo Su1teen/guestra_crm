@@ -41,9 +41,10 @@ if (!propertyId || !profile || !["borovoe", "astana"].includes(profile) || args.
   process.exit(1);
 }
 
-type Turn = ["guest" | "ai", string, number];
+type Turn = ["guest" | "ai" | "manager" | "note", string, number];
 interface Scenario { key: string; guest: { firstName: string; lastName: string; phone: string }; turns: Turn[];
-  handoff?: { reasonCode: string; summary: string; priority: "low" | "medium" | "high" | "urgent" }; closed?: boolean }
+  handoff?: { reasonCode: string; summary: string; priority: "low" | "medium" | "high" | "urgent" }; closed?: boolean;
+  /** A chat a sales manager already took over: assigned to the first manager on the line, no assistant replies. */ managed?: boolean }
 
 // Minutes before now for each message; the assistant's replies come a minute after the guest.
 const BOROVOE: Scenario[] = [
@@ -129,6 +130,20 @@ const ASTANA: Scenario[] = [
     { reasonCode: "guest_requested_human", summary: "Номер 304: просит поздний выезд до 16:00 завтра.", priority: "medium" }, turns: [
     ["guest", "Можно завтра выехать в 16:00? Поезд вечером.", 50],
     ["ai", "Карина, передаю вашу просьбу менеджеру — он проверит загрузку и подтвердит.", 49]] },
+  { key: "reschedule", guest: { firstName: "Айдар", lastName: "Арманов", phone: "+7 701 555 22 07" }, managed: true, turns: [
+    // Training example TRAIN-RESCHEDULE-01: learning channel only. The late check-out wording is the example's own agreement, not a rule.
+    ["guest", "Здравствуйте! Можно перенести мою бронь с 10–12 декабря на 12–14 декабря? И выехать 14-го в 16:00?", 1400],
+    ["manager", "Здравствуйте, Айдар! Уточню: заезд 12 декабря, выезд 14 декабря; двое взрослых, Делюкс без питания — всё остаётся прежним?", 1395],
+    ["guest", "Да, всё верно.", 1393],
+    ["manager", "Проверю доступность и условия переноса. Возможность и стоимость позднего выезда уточню отдельно. По нему вернусь с ответом завтра до 11:00. Подойдёт?", 1390],
+    ["guest", "Да, спасибо, подойдёт.", 1388],
+    ["manager", "На 12–14 декабря Делюкс доступен: две ночи, двое взрослых, без питания. Стоимость проживания — 120 000 ₸ вместо прежних 100 000 ₸. На новые даты согласованный тариф — 60 000 ₸ за ночь.", 1370],
+    ["manager", "Ранее внесённые 50 000 ₸ учитываются. Остаток по проживанию — 70 000 ₸. Отдельного сбора за перенос по согласованным условиям нет; порядок оплаты остатка сохраняется.", 1369],
+    ["manager", "Поздний выезд в 16:00 пока не подтверждён; его возможная стоимость в эти суммы не включена. Как договорились, уточню его отдельно. Подтверждаете перенос дат и новые условия проживания?", 1368],
+    ["guest", "Да, согласен на 12–14 декабря, стоимость проживания 120 000 ₸ и остаток 70 000 ₸. Оформляйте перенос. По позднему выезду жду отдельный ответ.", 1360],
+    ["note", "Учебный пример TRAIN-RESCHEDULE-01. По согласованию с гостем перенос с 10–12 на 12–14 декабря 2026 года сохранён в PMS. Делюкс, 2 взрослых, 2 ночи, без питания. Проживание 120 000 ₸ вместо 100 000 ₸. Ранее оплачено 50 000 ₸; остаток по проживанию 70 000 ₸. Результат проверен. Отдельная просьба о позднем выезде 14 декабря в 16:00 не подтверждена; создана задача, назначены ответственный и срок. Возможная плата за поздний выезд не включена.", 1355],
+    ["manager", "Айдар, перенос оформлен: заезд 12 декабря, выезд 14 декабря. Делюкс, двое взрослых, без питания. Проживание — 120 000 ₸; оплачено 50 000 ₸; остаток по проживанию — 70 000 ₸.", 1354],
+    ["manager", "Просьба о выезде в 16:00 пока на проверке. О возможности и условиях сообщу отдельно завтра до 11:00, как договорились.", 1353]] },
 ];
 
 const MANAGERS: Record<string, { name: string; email: string }[]> = {
@@ -187,7 +202,7 @@ const removeLegacyChats = async (database: Database) => {
   return legacy.length;
 };
 
-const seedChats = async (database: Database) => {
+const seedChats = async (database: Database, managers: { id: string }[]) => {
   const scenarios = profile === "borovoe" ? BOROVOE : ASTANA;
   const prefix = `demo-${propertyId}-`;
   await database.delete(s.conversations).where(and(eq(s.conversations.propertyId, propertyId), like(s.conversations.externalChatId, `${prefix}%`)));
@@ -207,14 +222,21 @@ const seedChats = async (database: Database) => {
         conversationId = result.conversationId!;
         await database.update(s.messages).set({ sentAt: at(minutesAgo), receivedAt: at(minutesAgo), createdAt: at(minutesAgo) }).where(eq(s.messages.id, result.messageId!));
       } else {
-        await database.insert(s.messages).values({ id: `message_${randomUUID()}`, conversationId, direction: "out", senderType: "ai", text, sentAt: at(minutesAgo),
-          createdAt: at(minutesAgo), provider: "studio", deliveryStatus: "delivered", idempotencyKey: `${chatId}-${index}-ai` });
+        // Assistant reply, a manager's reply to the guest, or an internal note that the guest never sees.
+        const note = who === "note", staff = who === "manager" || note;
+        await database.insert(s.messages).values({ id: `message_${randomUUID()}`, conversationId, direction: note ? "note" : "out", senderType: staff ? "human" : "ai", text,
+          sentAt: at(minutesAgo), createdAt: at(minutesAgo), provider: "studio", deliveryStatus: note ? "sent" : "delivered", idempotencyKey: `${chatId}-${index}-${who}`,
+          ...(staff && managers[0] ? { employeeId: managers[0].id } : {}) });
       }
     }
     const last = scenario.turns.at(-1)!, firstGuest = scenario.turns[0]!;
     const lastGuest = [...scenario.turns].reverse().find((t) => t[0] === "guest")!;
     const base = { createdAt: at(firstGuest[2]), lastMessageAt: at(last[2]), lastInboundAt: at(lastGuest[2]), firstResponseAt: at(firstGuest[2] - 1) };
-    if (scenario.handoff) {
+    if (scenario.managed) {
+      await database.update(s.conversations).set({ ...base, automationMode: "human", status: "open", unreadCount: 0, assigneeId: managers[0]?.id ?? null,
+        assignedAt: at(lastGuest[2]), firstResponseAt: at(scenario.turns.find((t) => t[0] === "manager")![2]), handoffResolvedAt: at(lastGuest[2]) })
+        .where(eq(s.conversations.id, conversationId));
+    } else if (scenario.handoff) {
       await database.update(s.conversations).set({ ...base, automationMode: "needs_human", status: "open", handoffReasonCode: scenario.handoff.reasonCode,
         handoffNote: scenario.handoff.summary, handoffPriority: scenario.handoff.priority, handoffRequestedAt: at(last[2]), unreadCount: 1,
         urgent: scenario.handoff.priority === "urgent", urgentReason: scenario.handoff.priority === "urgent" ? scenario.handoff.summary : null })
@@ -280,7 +302,7 @@ const seedCommissions = async (database: Database, managers: { id: string }[]) =
 try {
   const managers = await ensureManagers(db);
   const removed = args.get("remove-legacy-chats") === "true" ? await removeLegacyChats(db) : 0;
-  const chats = await seedChats(db);
+  const chats = await seedChats(db, managers);
   const commissions = await seedCommissions(db, managers);
   const team = await db.select({ count: sql<number>`count(*)::int` }).from(s.employeeProperties).where(eq(s.employeeProperties.propertyId, propertyId));
   console.log(JSON.stringify({ propertyId, managers: managers.map((m) => m.name), linkedStaff: team[0]?.count, legacyChatsRemoved: removed, ...chats, commissionStays: commissions }, null, 2));
